@@ -126,17 +126,17 @@ use crate::unstable::{path_to_string, LittleEndianReadExt};
 pub use zip_archive::ZipArchive;
 
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum CryptoReader<'a, R: Read> {
-    Plaintext(io::Take<&'a mut R>),
-    ZipCrypto(ZipCryptoReaderValid<io::Take<&'a mut R>>),
+pub(crate) enum CryptoReader<R: Read> {
+    Plaintext(io::Take<R>),
+    ZipCrypto(ZipCryptoReaderValid<io::Take<R>>),
     #[cfg(feature = "aes-crypto")]
     Aes {
-        reader: AesReaderValid<io::Take<&'a mut R>>,
+        reader: AesReaderValid<io::Take<R>>,
         vendor_version: AesVendorVersion,
     },
 }
 
-impl<R: Read> Read for CryptoReader<'_, R> {
+impl<R: Read> Read for CryptoReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             CryptoReader::Plaintext(r) => r.read(buf),
@@ -165,9 +165,9 @@ impl<R: Read> Read for CryptoReader<'_, R> {
     }
 }
 
-impl<'a, R: Read> CryptoReader<'a, R> {
+impl<R: Read> CryptoReader<R> {
     /// Consumes this decoder, returning the underlying reader.
-    pub fn into_inner(self) -> io::Take<&'a mut R> {
+    pub fn into_inner(self) -> io::Take<R> {
         match self {
             CryptoReader::Plaintext(r) => r,
             CryptoReader::ZipCrypto(r) => r.into_inner(),
@@ -199,13 +199,13 @@ fn invalid_state<T>() -> io::Result<T> {
     ))
 }
 
-pub(crate) enum ZipFileReader<'a, R: Read> {
+pub(crate) enum ZipFileReader<R: Read> {
     NoReader,
-    Raw(io::Take<&'a mut R>),
-    Compressed(Box<Crc32Reader<Decompressor<io::BufReader<CryptoReader<'a, R>>>>>),
+    Raw(io::Take<R>),
+    Compressed(Box<Crc32Reader<Decompressor<io::BufReader<CryptoReader<R>>>>>),
 }
 
-impl<R: Read> Read for ZipFileReader<'_, R> {
+impl<R: Read> Read for ZipFileReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             ZipFileReader::NoReader => invalid_state(),
@@ -239,8 +239,8 @@ impl<R: Read> Read for ZipFileReader<'_, R> {
     }
 }
 
-impl<'a, R: Read> ZipFileReader<'a, R> {
-    fn into_inner(self) -> io::Result<io::Take<&'a mut R>> {
+impl<R: Read> ZipFileReader<R> {
+    fn into_inner(self) -> io::Result<io::Take<R>> {
         match self {
             ZipFileReader::NoReader => invalid_state(),
             ZipFileReader::Raw(r) => Ok(r),
@@ -254,7 +254,7 @@ impl<'a, R: Read> ZipFileReader<'a, R> {
 /// A struct for reading a zip file
 pub struct ZipFile<'a, R: Read> {
     pub(crate) data: Cow<'a, ZipFileData>,
-    pub(crate) reader: ZipFileReader<'a, R>,
+    pub(crate) reader: ZipFileReader<R>,
 }
 
 /// A struct for reading and seeking a zip file
@@ -337,12 +337,12 @@ pub(crate) fn make_writable_dir_all<T: AsRef<Path>>(outpath: T) -> Result<(), Zi
     Ok(())
 }
 
-pub(crate) fn find_content<'a, R: Read + Seek>(
+pub(crate) fn find_content<R: Read + Seek>(
     data: &ZipFileData,
-    reader: &'a mut R,
-) -> ZipResult<io::Take<&'a mut R>> {
+    mut reader: R,
+) -> ZipResult<io::Take<R>> {
     // TODO: use .get_or_try_init() once stabilized to provide a closure returning a Result!
-    let data_start = data.data_start(reader)?;
+    let data_start = data.data_start(&mut reader)?;
 
     reader.seek(SeekFrom::Start(data_start))?;
     Ok(reader.take(data.compressed_size))
@@ -392,12 +392,12 @@ pub(crate) fn find_data_start(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn make_crypto_reader<'a, R: Read>(
+pub(crate) fn make_crypto_reader<R: Read>(
     data: &ZipFileData,
-    reader: io::Take<&'a mut R>,
+    reader: io::Take<R>,
     password: Option<&[u8]>,
     aes_info: Option<(AesMode, AesVendorVersion, CompressionMethod)>,
-) -> ZipResult<CryptoReader<'a, R>> {
+) -> ZipResult<CryptoReader<R>> {
     #[allow(deprecated)]
     {
         if let CompressionMethod::Unsupported(_) = data.compression_method {
@@ -991,13 +991,25 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// There are many passwords out there that will also pass the validity checks
     /// we are able to perform. This is a weakness of the ZipCrypto algorithm,
     /// due to its fairly primitive approach to cryptography.
-    pub fn by_name_decrypt(&mut self, name: &str, password: &[u8]) -> ZipResult<ZipFile<R>> {
+    pub fn by_name_decrypt(
+        &mut self,
+        name: &str,
+        password: &[u8],
+    ) -> ZipResult<ZipFile<'_, &mut R>> {
         self.by_name_with_optional_password(name, Some(password))
     }
 
     /// Search for a file entry by name
-    pub fn by_name(&mut self, name: &str) -> ZipResult<ZipFile<R>> {
+    pub fn by_name(&mut self, name: &str) -> ZipResult<ZipFile<'_, &mut R>> {
         self.by_name_with_optional_password(name, None)
+    }
+
+    /// Search for a file entry by name, clones reader instead of borrowing it.
+    pub fn by_name_shared(&self, name: &str) -> ZipResult<ZipFile<'_, R>>
+    where
+        R: Clone,
+    {
+        self.by_name_with_optional_password_shared(name, None)
     }
 
     /// Get the index of a file entry by name, if it's present.
@@ -1022,12 +1034,12 @@ impl<R: Read + Seek> ZipArchive<R> {
     }
 
     /// Search for a file entry by name and return a seekable object.
-    pub fn by_name_seek(&mut self, name: &str) -> ZipResult<ZipFileSeek<R>> {
+    pub fn by_name_seek(&mut self, name: &str) -> ZipResult<ZipFileSeek<'_, R>> {
         self.by_index_seek(self.index_for_name(name).ok_or(ZipError::FileNotFound)?)
     }
 
     /// Search for a file entry by index and return a seekable object.
-    pub fn by_index_seek(&mut self, index: usize) -> ZipResult<ZipFileSeek<R>> {
+    pub fn by_index_seek(&mut self, index: usize) -> ZipResult<ZipFileSeek<'_, R>> {
         let reader = &mut self.reader;
         self.shared
             .files
@@ -1051,15 +1063,29 @@ impl<R: Read + Seek> ZipArchive<R> {
             })
     }
 
-    fn by_name_with_optional_password<'a>(
-        &'a mut self,
+    fn by_name_with_optional_password(
+        &mut self,
         name: &str,
         password: Option<&[u8]>,
-    ) -> ZipResult<ZipFile<'a, R>> {
+    ) -> ZipResult<ZipFile<'_, &'_ mut R>> {
         let Some(index) = self.shared.files.get_index_of(name) else {
             return Err(ZipError::FileNotFound);
         };
         self.by_index_with_optional_password(index, password)
+    }
+
+    fn by_name_with_optional_password_shared(
+        &self,
+        name: &str,
+        password: Option<&[u8]>,
+    ) -> ZipResult<ZipFile<'_, R>>
+    where
+        R: Clone,
+    {
+        let Some(index) = self.shared.files.get_index_of(name) else {
+            return Err(ZipError::FileNotFound);
+        };
+        self.by_index_with_optional_password_shared(index, password)
     }
 
     /// Get a contained file by index, decrypt with given password
@@ -1079,17 +1105,17 @@ impl<R: Read + Seek> ZipArchive<R> {
         &mut self,
         file_number: usize,
         password: &[u8],
-    ) -> ZipResult<ZipFile<'_, R>> {
+    ) -> ZipResult<ZipFile<'_, &mut R>> {
         self.by_index_with_optional_password(file_number, Some(password))
     }
 
     /// Get a contained file by index
-    pub fn by_index(&mut self, file_number: usize) -> ZipResult<ZipFile<'_, R>> {
+    pub fn by_index(&mut self, file_number: usize) -> ZipResult<ZipFile<'_, &mut R>> {
         self.by_index_with_optional_password(file_number, None)
     }
 
     /// Get a contained file by index without decompressing it
-    pub fn by_index_raw(&mut self, file_number: usize) -> ZipResult<ZipFile<'_, R>> {
+    pub fn by_index_raw(&mut self, file_number: usize) -> ZipResult<ZipFile<'_, &mut R>> {
         let reader = &mut self.reader;
         let (_, data) = self
             .shared
@@ -1106,7 +1132,7 @@ impl<R: Read + Seek> ZipArchive<R> {
         &mut self,
         file_number: usize,
         mut password: Option<&[u8]>,
-    ) -> ZipResult<ZipFile<'_, R>> {
+    ) -> ZipResult<ZipFile<'_, &mut R>> {
         let (_, data) = self
             .shared
             .files
@@ -1119,6 +1145,35 @@ impl<R: Read + Seek> ZipArchive<R> {
             _ => {}
         }
         let limit_reader = find_content(data, &mut self.reader)?;
+
+        let crypto_reader = make_crypto_reader(data, limit_reader, password, data.aes_mode)?;
+
+        Ok(ZipFile {
+            data: Cow::Borrowed(data),
+            reader: make_reader(data.compression_method, data.crc32, crypto_reader)?,
+        })
+    }
+
+    fn by_index_with_optional_password_shared(
+        &self,
+        file_number: usize,
+        mut password: Option<&[u8]>,
+    ) -> ZipResult<ZipFile<'_, R>>
+    where
+        R: Clone,
+    {
+        let (_, data) = self
+            .shared
+            .files
+            .get_index(file_number)
+            .ok_or(ZipError::FileNotFound)?;
+
+        match (password, data.encrypted) {
+            (None, true) => return Err(ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)),
+            (Some(_), false) => password = None, //Password supplied, but none needed! Discard.
+            _ => {}
+        }
+        let limit_reader = find_content(data, self.reader.clone())?;
 
         let crypto_reader = make_crypto_reader(data, limit_reader, password, data.aes_mode)?;
 
@@ -1200,6 +1255,13 @@ impl<R: Read + Seek> ZipArchive<R> {
         }
 
         Ok(root_dir)
+    }
+
+    /// Return an immutable reference to the inner reader object
+    ///
+    /// The position of the reader is undefined.
+    pub fn inner(&self) -> &R {
+        &self.reader
     }
 
     /// Unwrap and return the inner reader object
@@ -1499,7 +1561,7 @@ pub trait HasZipMetadata {
 
 /// Methods for retrieving information on zip files
 impl<'a, R: Read> ZipFile<'a, R> {
-    pub(crate) fn take_raw_reader(&mut self) -> io::Result<io::Take<&'a mut R>> {
+    pub(crate) fn take_raw_reader(&mut self) -> io::Result<io::Take<R>> {
         mem::replace(&mut self.reader, ZipFileReader::NoReader).into_inner()
     }
 
@@ -1870,7 +1932,7 @@ impl<R: Read> Drop for ZipFile<'_, R> {
 /// * `comment`: set to an empty string
 /// * `data_start`: set to 0
 /// * `external_attributes`: `unix_mode()`: will return None
-pub fn read_zipfile_from_stream<R: Read>(reader: &mut R) -> ZipResult<Option<ZipFile<'_, R>>> {
+pub fn read_zipfile_from_stream<R: Read>(mut reader: R) -> ZipResult<Option<ZipFile<'static, R>>> {
     // We can't use the typical ::parse() method, as we follow separate code paths depending on the
     // "magic" value (since the magic value will be from the central directory header if we've
     // finished iterating over all the actual files).
@@ -1887,7 +1949,7 @@ pub fn read_zipfile_from_stream<R: Read>(reader: &mut R) -> ZipResult<Option<Zip
 
     let block = block.from_le();
 
-    let mut result = ZipFileData::from_local_block(block, reader)?;
+    let mut result = ZipFileData::from_local_block(block, &mut reader)?;
 
     match parse_extra_field(&mut result) {
         Ok(..) | Err(ZipError::Io(..)) => {}
@@ -1895,6 +1957,48 @@ pub fn read_zipfile_from_stream<R: Read>(reader: &mut R) -> ZipResult<Option<Zip
     }
 
     let limit_reader = reader.take(result.compressed_size);
+
+    let result_crc32 = result.crc32;
+    let result_compression_method = result.compression_method;
+    let crypto_reader = make_crypto_reader(&result, limit_reader, None, None)?;
+
+    Ok(Some(ZipFile {
+        data: Cow::Owned(result),
+        reader: make_reader(result_compression_method, result_crc32, crypto_reader)?,
+    }))
+}
+
+/// Like `read_zipfile_from_stream` but for `Read + Seek + Clone`.
+///
+/// Returns a new clone of the reader instead of moving the original.
+pub fn read_shared_zipfile_from_stream<R: Read + Seek + Clone>(
+    mut reader: &mut R,
+) -> ZipResult<Option<ZipFile<'static, R>>> {
+    let mut block = ZipLocalEntryBlock::zeroed();
+    reader.read_exact(block.as_bytes_mut())?;
+
+    match block.magic().from_le() {
+        spec::Magic::LOCAL_FILE_HEADER_SIGNATURE => (),
+        spec::Magic::CENTRAL_DIRECTORY_HEADER_SIGNATURE => return Ok(None),
+        _ => return Err(ZipLocalEntryBlock::WRONG_MAGIC_ERROR),
+    }
+
+    let block = block.from_le();
+
+    let mut result = ZipFileData::from_local_block(block, &mut reader)?;
+
+    match parse_extra_field(&mut result) {
+        Ok(..) | Err(ZipError::Io(..)) => {}
+        Err(e) => return Err(e),
+    }
+
+    if result.compressed_size > i64::MAX as u64 {
+        return Err(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "compressed > 2^63-1").into(),
+        );
+    }
+    let limit_reader = reader.clone().take(result.compressed_size);
+    reader.seek(std::io::SeekFrom::Current(result.compressed_size as i64))?;
 
     let result_crc32 = result.crc32;
     let result_compression_method = result.compression_method;
